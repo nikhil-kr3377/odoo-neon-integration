@@ -203,6 +203,7 @@ def db_check():
             detail="Database connection failed. Check Render logs."
         )
 
+
 @app.post("/webhook/{secret}")
 async def receive_product(request: Request, secret: str):
 
@@ -238,14 +239,12 @@ async def receive_product(request: Request, secret: str):
     manufacturer_id = int(match.group(1))
     product_code = match.group(2)
     status = "ACTIVE" if active else "INACTIVE"
-    
 
- try:
+    try:
         attributes = fetch_odoo_attributes(odoo_id)
 
         with get_db_connection() as conn:
-            # Existing database operations
-
+            with conn.cursor() as cur:
 
                 # Confirm that the manufacturer exists
                 cur.execute("""
@@ -367,12 +366,12 @@ async def receive_product(request: Request, secret: str):
             "message": "Product synchronized to Neon"
         }
 
-     except HTTPException as exc:
+    except HTTPException as exc:
         if exc.status_code >= 500:
             log_sync_failure(data, exc.detail)
         raise
 
-     except Exception as exc:
+    except Exception as exc:
         logging.exception("Product synchronization failed")
         log_sync_failure(data, str(exc))
 
@@ -380,6 +379,7 @@ async def receive_product(request: Request, secret: str):
             status_code=500,
             detail="Product synchronization failed. Check server logs."
         )
+
 
 
 
