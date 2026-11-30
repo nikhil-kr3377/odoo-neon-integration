@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -26,8 +25,16 @@ def get_db_connection():
     )
     
 
-def log_sync_failure(data, error_message):
+def log_sync_failure(data, error_message, status="PENDING", retryable=True):
+    """Save a failed webhook in marketplace.webhook_sync_failures.
+
+    Uses its own connection, so it still works when the main
+    transaction has been rolled back.
+    """
     try:
+        if not isinstance(data, dict):
+            data = {"raw_payload": str(data)}
+
         odoo_id = data.get("id")
         product_name = data.get("name")
 
@@ -48,27 +55,37 @@ def log_sync_failure(data, error_message):
                     )
                     VALUES (
                         %s, %s, %s::jsonb,
-                        'PENDING', 0, 5, %s,
-                        CURRENT_TIMESTAMP
+                        %s, 0, %s, %s,
+                        CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END
                     )
                     """,
                     (
                         odoo_id,
                         product_name,
-                        json.dumps(data),
-                        str(error_message)[:4000]
+                        json.dumps(data, default=str),
+                        status,
+                        5 if retryable else 0,
+                        str(error_message)[:4000],
+                        retryable,
                     )
                 )
 
         logging.info(
-            "Failure recorded for Odoo product ID: %s",
-            odoo_id
+            "Failure recorded for Odoo product ID: %s (status=%s)",
+            odoo_id, status
         )
 
     except Exception:
         logging.exception(
             "Could not save webhook failure in Neon"
         )
+
+
+def reject(data, message):
+    """Log a validation failure, save it, and return a 400 to Odoo."""
+    logging.warning("Webhook rejected: %s | payload=%s", message, data)
+    log_sync_failure(data, message, status="VALIDATION_FAILED", retryable=False)
+    raise HTTPException(status_code=400, detail=message)
 
 
 
@@ -213,27 +230,30 @@ async def receive_product(request: Request, secret: str):
     try:
         data = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+        body = (await request.body()).decode("utf-8", errors="replace")
+        reject({"raw_payload": body[:4000]}, "Invalid JSON payload")
+
+    if not isinstance(data, dict):
+        reject({"raw_payload": data}, "Payload must be a JSON object")
 
     odoo_id = data.get("id")
     name = data.get("name")
     default_code = data.get("default_code")
     price = data.get("list_price") or 0
-    description = data.get("description_sale")
+    description = data.get("description_sale") or None
     active = data.get("active", True)
 
+    # Odoo sends empty fields as False, not None
     if not odoo_id or not name or not default_code:
-        raise HTTPException(
-            status_code=400,
-            detail="Product ID, name and internal reference are required"
-        )
+        reject(data, "Product ID, name and internal reference are required")
 
-    match = re.match(r"^M(\d+)-(.+)$", str(default_code))
+    match = re.match(r"^M(\d+)-(.+)$", str(default_code).strip())
 
     if not match:
-        raise HTTPException(
-            status_code=400,
-            detail="Internal Reference must use M{manufacturer_id}-{product_code}"
+        reject(
+            data,
+            f"Invalid Internal Reference '{default_code}'. "
+            "Expected format M{manufacturer_id}-{product_code}, e.g. M12-ABC100"
         )
 
     manufacturer_id = int(match.group(1))
@@ -256,7 +276,7 @@ async def receive_product(request: Request, secret: str):
                 if cur.fetchone() is None:
                     raise HTTPException(
                         status_code=400,
-                        detail="Manufacturer does not exist in Neon"
+                        detail=f"Manufacturer {manufacturer_id} does not exist in Neon"
                     )
 
                 # First: update using the Odoo product ID
@@ -368,7 +388,15 @@ async def receive_product(request: Request, secret: str):
 
     except HTTPException as exc:
         if exc.status_code >= 500:
+            # Temporary problem (Odoo/Neon down): retry later
             log_sync_failure(data, exc.detail)
+        else:
+            # Bad data (e.g. manufacturer missing): retrying won't help
+            logging.warning("Webhook rejected: %s | payload=%s", exc.detail, data)
+            log_sync_failure(
+                data, exc.detail,
+                status="VALIDATION_FAILED", retryable=False
+            )
         raise
 
     except Exception as exc:
