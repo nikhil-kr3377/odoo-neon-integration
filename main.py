@@ -4,6 +4,7 @@ import re
 import hmac
 import logging
 import requests
+import json
 
 import psycopg
 from fastapi import FastAPI, Request, HTTPException
@@ -23,6 +24,53 @@ def get_db_connection():
         password=os.environ["PGPASSWORD"],
         sslmode="require"
     )
+    
+
+def log_sync_failure(data, error_message):
+    try:
+        odoo_id = data.get("id")
+        product_name = data.get("name")
+
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO marketplace.webhook_sync_failures
+                    (
+                        odoo_product_id,
+                        product_name,
+                        webhook_payload,
+                        sync_status,
+                        retry_count,
+                        max_retries,
+                        last_error,
+                        next_retry_at
+                    )
+                    VALUES (
+                        %s, %s, %s::jsonb,
+                        'PENDING', 0, 5, %s,
+                        CURRENT_TIMESTAMP
+                    )
+                    """,
+                    (
+                        odoo_id,
+                        product_name,
+                        json.dumps(data),
+                        str(error_message)[:4000]
+                    )
+                )
+
+        logging.info(
+            "Failure recorded for Odoo product ID: %s",
+            odoo_id
+        )
+
+    except Exception:
+        logging.exception(
+            "Could not save webhook failure in Neon"
+        )
+
+
 
 def fetch_odoo_attributes(product_id):
     odoo_url = os.getenv("ODOO_URL", "").rstrip("/")
@@ -190,9 +238,11 @@ async def receive_product(request: Request, secret: str):
     manufacturer_id = int(match.group(1))
     product_code = match.group(2)
     status = "ACTIVE" if active else "INACTIVE"
-    attributes = fetch_odoo_attributes(odoo_id)
+    
 
-    try:
+       try:
+        attributes = fetch_odoo_attributes(odoo_id)
+
         with get_db_connection() as conn:
             with conn.cursor() as cur:
 
