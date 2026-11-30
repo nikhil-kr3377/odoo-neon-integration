@@ -242,11 +242,6 @@ async def receive_product(request: Request, secret: str):
     try:
         attributes = fetch_odoo_attributes(odoo_id)
 
-        raise HTTPException(
-            status_code=500,
-            detail="TEST_FAILURE_LOGGING"
-        )
-
         with get_db_connection() as conn:
   
             with conn.cursor() as cur:
