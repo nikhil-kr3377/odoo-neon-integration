@@ -240,11 +240,12 @@ async def receive_product(request: Request, secret: str):
     status = "ACTIVE" if active else "INACTIVE"
     
 
-       try:
+ try:
         attributes = fetch_odoo_attributes(odoo_id)
 
         with get_db_connection() as conn:
-            with conn.cursor() as cur:
+            # Existing database operations
+
 
                 # Confirm that the manufacturer exists
                 cur.execute("""
@@ -366,10 +367,15 @@ async def receive_product(request: Request, secret: str):
             "message": "Product synchronized to Neon"
         }
 
-    except HTTPException:
+     except HTTPException as exc:
+        if exc.status_code >= 500:
+            log_sync_failure(data, exc.detail)
         raise
-    except Exception:
+
+     except Exception as exc:
         logging.exception("Product synchronization failed")
+        log_sync_failure(data, str(exc))
+
         raise HTTPException(
             status_code=500,
             detail="Product synchronization failed. Check server logs."
