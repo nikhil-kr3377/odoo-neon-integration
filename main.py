@@ -239,8 +239,7 @@ async def receive_product(request: Request, secret: str):
     manufacturer_id = int(match.group(1))
     product_code = match.group(2)
     status = "ACTIVE" if active else "INACTIVE"
-
-   try:
+    try:
         attributes = fetch_odoo_attributes(odoo_id)
 
         raise HTTPException(
@@ -249,6 +248,7 @@ async def receive_product(request: Request, secret: str):
         )
 
         with get_db_connection() as conn:
+  
             with conn.cursor() as cur:
 
                 # Confirm that the manufacturer exists
