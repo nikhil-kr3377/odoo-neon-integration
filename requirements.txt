@@ -1,5 +1,4 @@
-
-fastapi
-uvicorn
-psycopg[binary]
-requests
+fastapi>=0.110
+uvicorn[standard]>=0.29
+requests>=2.31
+psycopg[binary]>=3.1
