@@ -52,6 +52,8 @@ ODOO_CONFIG_FIELD = os.getenv("ODOO_CONFIG_FIELD", "").strip()  # e.g. x_qed_con
 # (not Odoo's Internal Reference / Barcode, which mean something else).
 ODOO_SKU_FIELD = os.getenv("ODOO_SKU_FIELD", "x_sku_code").strip()
 ODOO_UPC_FIELD = os.getenv("ODOO_UPC_FIELD", "x_upc_code").strip()
+ODOO_DATA_LINKS_FIELD = os.getenv("ODOO_DATA_LINKS_FIELD", "x_data_links").strip()
+ODOO_MAX_SCAN_FIELD = os.getenv("ODOO_MAX_SCAN_FIELD", "x_max_scan_count").strip()
 
 # Schema holding the QED tables: "marketplace" for testing, the QED schema (e.g. "public") later.
 DB_SCHEMA = os.getenv("DB_SCHEMA", "marketplace").strip()
@@ -186,7 +188,7 @@ def get_db_connection():
 
 # --------------------------------------------------------------------------- Odoo API
 PRODUCT_FIELDS = [
-    "id", "name", ODOO_SKU_FIELD, ODOO_UPC_FIELD,
+    "id", "name", ODOO_SKU_FIELD, ODOO_UPC_FIELD, ODOO_DATA_LINKS_FIELD, ODOO_MAX_SCAN_FIELD,
     "description_sale", "description", "categ_id", "active",
     "create_uid", "write_uid",          # Odoo user who created / last changed the product
 ]
@@ -535,6 +537,8 @@ def build_item_values(product, attributes, details):
         "category": category[1].split("/")[-1].strip() if category else None,
         "skuCode": clean(product.get(ODOO_SKU_FIELD)),     # Odoo custom field "SKU Code"
         "upcCode": clean(product.get(ODOO_UPC_FIELD)),     # Odoo custom field "UPC Code"
+        "dataLinks": clean(product.get(ODOO_DATA_LINKS_FIELD)),            # "Data Links"
+        "maxscancountallowed": clean(product.get(ODOO_MAX_SCAN_FIELD)),    # "Max Scan Count Allowed"
         "shortdescription": clean(product.get("description_sale")),
         "description": strip_html(product.get("description")),
     })
