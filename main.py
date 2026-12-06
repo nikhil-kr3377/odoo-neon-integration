@@ -35,11 +35,23 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 # Defaults are the test org / user created by sql/02_seed_test_data.sql.
 # Set QED_ORG_ID / QED_SYSTEM_USER_ID in Render only when moving to the real QED data.
 QED_ORG_ID = os.getenv("QED_ORG_ID") or "00000000-0000-4000-8000-000000000001"          # QED_Client_Org.id
-QED_SYSTEM_USER_ID = os.getenv("QED_SYSTEM_USER_ID") or "00000000-0000-4000-8000-000000000002"  # User.id for createBy / updateby
+# Fallback for createBy / updateby, used only when Odoo returns no creator / editor
+QED_SYSTEM_USER_ID = os.getenv("QED_SYSTEM_USER_ID") or "00000000-0000-4000-8000-000000000002"
+
+# Odoo users who are not in QED yet are added to "User" with these values
+QED_USER_AUTH_PROVIDER = "odoo"                                   # "authUid" = Odoo res.users id
+QED_NEW_USER_TYPE = os.getenv("QED_NEW_USER_TYPE", "ManufacturerUser")   # enum USER_TYPE
+QED_NEW_USER_ROLE = os.getenv("QED_NEW_USER_ROLE", "ManufacturerUser")   # enum USER_ROLE
+
 ODOO_URL = os.getenv("ODOO_URL", "").rstrip("/")
 ODOO_API_KEY = os.getenv("ODOO_API_KEY", "")
 ODOO_DB = os.getenv("ODOO_DB", "")                              # only needed if the Odoo server hosts several DBs
 ODOO_CONFIG_FIELD = os.getenv("ODOO_CONFIG_FIELD", "").strip()  # e.g. x_qed_configuration; empty = use product category
+
+# Custom fields on product.template that hold QED's SKU Code and UPC Code
+# (not Odoo's Internal Reference / Barcode, which mean something else).
+ODOO_SKU_FIELD = os.getenv("ODOO_SKU_FIELD", "x_sku_code").strip()
+ODOO_UPC_FIELD = os.getenv("ODOO_UPC_FIELD", "x_upc_code").strip()
 
 # Schema holding the QED tables: "marketplace" for testing, the QED schema (e.g. "public") later.
 DB_SCHEMA = os.getenv("DB_SCHEMA", "marketplace").strip()
@@ -56,6 +68,7 @@ T_ITEM = qualified("SMEItem")
 T_CONFIG = qualified("SMEItemConfiguration")
 T_CONFIG_DETAIL = qualified("SMEItemConfigurationDetail")
 T_FAILURES = qualified("webhook_sync_failures")
+T_USER = qualified("User")
 
 
 # --------------------------------------------------------------------------- SMEItem columns
@@ -72,7 +85,6 @@ COLUMN_LIMITS = {"shortdescription": 500, "description": 2000}
 
 # Character Length given to labels that are created automatically for new Odoo attributes
 NEW_LABEL_LENGTH = int(os.getenv("NEW_LABEL_LENGTH", "250"))
-
 
 def compact(text):
     """'SKU Code' / 'sku_code' / 'skuCode' -> 'skucode' (used for lenient matching)."""
@@ -174,8 +186,9 @@ def get_db_connection():
 
 # --------------------------------------------------------------------------- Odoo API
 PRODUCT_FIELDS = [
-    "id", "name", "default_code", "barcode",
+    "id", "name", ODOO_SKU_FIELD, ODOO_UPC_FIELD,
     "description_sale", "description", "categ_id", "active",
+    "create_uid", "write_uid",          # Odoo user who created / last changed the product
 ]
 
 
@@ -241,6 +254,20 @@ def fetch_odoo_attributes(odoo_id):
     return attributes
 
 
+def odoo_uid(value):
+    """create_uid / write_uid come as [id, "name"] or False."""
+    return value[0] if isinstance(value, list) and value else None
+
+
+def fetch_odoo_users(user_ids):
+    """{odoo user id: {"id", "name", "login", "email"}} for the given res.users ids."""
+    ids = sorted({uid for uid in user_ids if uid})
+    if not ids:
+        return {}
+    rows = odoo_call("res.users", "read", {"ids": ids, "fields": ["name", "login", "email"]})
+    return {row["id"]: row for row in rows}
+
+
 def configuration_name(product):
     """Which QED configuration (Watch, Earbud...) this product belongs to."""
     if ODOO_CONFIG_FIELD:
@@ -258,6 +285,86 @@ def configuration_name(product):
         "The product has no QED configuration (set its product category in Odoo)",
         400, retryable=False,
     )
+
+
+# --------------------------------------------------------------------------- QED users
+def odoo_user_email(user):
+    """User.email is required and unique in QED: Odoo email, else login if it is an email."""
+    for value in (user.get("email"), user.get("login")):
+        value = clean(value)
+        if value and "@" in value:
+            return value.lower()
+    return f"odoo-user-{user['id']}@odoo.local"
+
+
+def find_qed_user(cur, odoo_user_id, email):
+    """A QED user already linked to this Odoo user, or an existing QED user with the same email."""
+    cur.execute(
+        f"""
+        SELECT id FROM {T_USER}
+        WHERE ("authProvider" = %s AND "authUid" = %s) OR lower(email) = lower(%s)
+        ORDER BY ("authProvider" = %s) DESC
+        LIMIT 1
+        """,
+        (QED_USER_AUTH_PROVIDER, str(odoo_user_id), email, QED_USER_AUTH_PROVIDER),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def ensure_qed_user(cur, odoo_user, dry_run=False):
+    """Return (QED User.id, created?) for an Odoo user, inserting the user into QED first
+    if it is not there. In a dry run nothing is inserted and the id of a new user is None."""
+    email = odoo_user_email(odoo_user)
+    user_id = find_qed_user(cur, odoo_user["id"], email)
+    if user_id:
+        return user_id, False
+    if dry_run:
+        return None, True
+
+    name = clean(odoo_user.get("name")) or email
+    first_name, _, last_name = name.partition(" ")
+    cur.execute(
+        f"""
+        INSERT INTO {T_USER}
+            ("id", "authProvider", "authUid", "type", "role", "email",
+             "displayName", "firstName", "lastName", "orgId", "timestamp")
+        VALUES (%s, %s, %s, %s::"{DB_SCHEMA}"."USER_TYPE", %s::"{DB_SCHEMA}"."USER_ROLE", %s,
+                %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        ON CONFLICT DO NOTHING
+        """,
+        (str(uuid.uuid4()), QED_USER_AUTH_PROVIDER, str(odoo_user["id"]),
+         QED_NEW_USER_TYPE, QED_NEW_USER_ROLE, email,
+         name, first_name, last_name or None, QED_ORG_ID),
+    )
+    created = cur.rowcount == 1
+
+    # Re-read: also covers a parallel sync that inserted the same user a moment earlier
+    user_id = find_qed_user(cur, odoo_user["id"], email)
+    if not user_id:
+        raise SyncError(f"Could not create QED user for Odoo user {odoo_user['id']} ({email})", 500)
+    if created:
+        log.info("Created QED user %s for Odoo user %s (%s)", user_id, odoo_user["id"], email)
+    return user_id, created
+
+
+def resolve_users(cur, odoo_users, creator_uid, updater_uid, dry_run=False):
+    """QED user ids for the Odoo creator and last editor of the product.
+    Returns (createBy id, updateby id, list of users created in QED)."""
+    resolved, created = {}, []
+    for uid in dict.fromkeys(u for u in (creator_uid, updater_uid) if u):
+        odoo_user = odoo_users.get(uid)
+        if not odoo_user:
+            continue
+        qed_id, was_created = ensure_qed_user(cur, odoo_user, dry_run=dry_run)
+        resolved[uid] = qed_id
+        if was_created:
+            created.append({"odoo_user_id": uid, "name": odoo_user.get("name"),
+                            "email": odoo_user_email(odoo_user)})
+
+    creator_id = resolved.get(creator_uid) or QED_SYSTEM_USER_ID
+    updater_id = resolved.get(updater_uid) or creator_id
+    return creator_id, updater_id, created
 
 
 # --------------------------------------------------------------------------- QED tables
@@ -292,7 +399,7 @@ def find_configuration(cur, config_name):
     return row[0] if row else None
 
 
-def insert_detail(cur, config_id, label, key_name, label_type, mandatory, length):
+def insert_detail(cur, config_id, label, key_name, label_type, mandatory, length, user_id):
     cur.execute(
         f"""
         INSERT INTO {T_CONFIG_DETAIL}
@@ -301,12 +408,11 @@ def insert_detail(cur, config_id, label, key_name, label_type, mandatory, length
              "characterLength", "updateby", "timestamp")
         VALUES (%s, %s, %s, %s, %s, %s, false, false, true, %s, %s, CURRENT_TIMESTAMP)
         """,
-        (str(uuid.uuid4()), config_id, label, key_name, label_type, mandatory, length,
-         QED_SYSTEM_USER_ID),
+        (str(uuid.uuid4()), config_id, label, key_name, label_type, mandatory, length, user_id),
     )
 
 
-def get_configuration(cur, config_name, dry_run=False):
+def get_configuration(cur, config_name, user_id, dry_run=False):
     """Find the configuration by name, or create it with the default labels.
     Returns (configuration id, labels, created?). In a dry run nothing is created
     and the id is None."""
@@ -336,10 +442,10 @@ def get_configuration(cur, config_name, dry_run=False):
             ("id", "orgId", "name", "isActive", "createBy", "updateby", "timestamp")
         VALUES (%s, %s, %s, true, %s, %s, CURRENT_TIMESTAMP)
         """,
-        (config_id, QED_ORG_ID, config_name.strip(), QED_SYSTEM_USER_ID, QED_SYSTEM_USER_ID),
+        (config_id, QED_ORG_ID, config_name.strip(), user_id, user_id),
     )
     for label, key_name, label_type, mandatory, length in DEFAULT_LABELS:
-        insert_detail(cur, config_id, label, key_name, label_type, mandatory, length)
+        insert_detail(cur, config_id, label, key_name, label_type, mandatory, length, user_id)
 
     log.info("Created QED configuration '%s' (%s)", config_name.strip(), config_id)
     return config_id, read_details(cur, config_id), True
@@ -361,7 +467,7 @@ def read_details(cur, config_id):
     ]
 
 
-def ensure_labels(cur, config_id, details, attributes, dry_run=False):
+def ensure_labels(cur, config_id, details, attributes, user_id, dry_run=False):
     """Give every Odoo attribute a label in the QED configuration.
 
     An attribute that already has a label (same name, case and spaces ignored) uses it.
@@ -399,7 +505,7 @@ def ensure_labels(cur, config_id, details, attributes, dry_run=False):
         column = free_columns.pop(0)
         length = max(NEW_LABEL_LENGTH, len(attribute["value"]))
         if not dry_run:
-            insert_detail(cur, config_id, attribute["name"], column, "text", False, length)
+            insert_detail(cur, config_id, attribute["name"], column, "text", False, length, user_id)
         details.append({"labelName": attribute["name"], "keyName": column, "labelType": "text",
                         "isMandatory": False, "characterLength": length})
         created.append({"labelName": attribute["name"], "keyName": column})
@@ -407,7 +513,7 @@ def ensure_labels(cur, config_id, details, attributes, dry_run=False):
     if created and not dry_run:
         cur.execute(
             f'UPDATE {T_CONFIG} SET "timestamp" = CURRENT_TIMESTAMP, updateby = %s WHERE id = %s',
-            (QED_SYSTEM_USER_ID, config_id),
+            (user_id, config_id),
         )
         log.info("Added labels to configuration %s: %s", config_id, created)
 
@@ -427,8 +533,8 @@ def build_item_values(product, attributes, details):
     values.update({
         "name": clean(product.get("name")),
         "category": category[1].split("/")[-1].strip() if category else None,
-        "skuCode": clean(product.get("default_code")),
-        "upcCode": clean(product.get("barcode")),
+        "skuCode": clean(product.get(ODOO_SKU_FIELD)),     # Odoo custom field "SKU Code"
+        "upcCode": clean(product.get(ODOO_UPC_FIELD)),     # Odoo custom field "UPC Code"
         "shortdescription": clean(product.get("description_sale")),
         "description": strip_html(product.get("description")),
     })
@@ -480,7 +586,7 @@ def build_item_values(product, attributes, details):
     return values, warnings
 
 
-def upsert_item(cur, odoo_id, config_id, values, is_active):
+def upsert_item(cur, odoo_id, config_id, values, is_active, creator_id, updater_id):
     odoo_key = str(odoo_id)
 
     # Two webhooks for the same product never run this block at the same time.
@@ -510,7 +616,7 @@ def upsert_item(cur, odoo_id, config_id, values, is_active):
         "configurationId": config_id,
         "applicationproductid": odoo_key,
         "isActive": is_active,
-        "updateby": QED_SYSTEM_USER_ID,
+        "updateby": updater_id,            # last Odoo editor
     }
 
     if row:
@@ -528,7 +634,7 @@ def upsert_item(cur, odoo_id, config_id, values, is_active):
     columns.update({
         "index": str(uuid.uuid4()),
         "orgId": QED_ORG_ID,
-        "createBy": QED_SYSTEM_USER_ID,
+        "createBy": creator_id,            # Odoo user who created the product
     })
     cur.execute(
         sql.SQL('INSERT INTO {} ({}, "timestamp") VALUES ({}, CURRENT_TIMESTAMP) '
@@ -549,11 +655,22 @@ def sync_product(odoo_id, dry_run=False):
     attributes = fetch_odoo_attributes(odoo_id)
     config_name = configuration_name(product)
 
+    creator_uid = odoo_uid(product.get("create_uid"))
+    updater_uid = odoo_uid(product.get("write_uid")) or creator_uid
+    odoo_users = fetch_odoo_users([creator_uid, updater_uid])
+
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            config_id, details, config_created = get_configuration(cur, config_name, dry_run=dry_run)
+            # 1) the Odoo users must exist in QED before anything references them
+            creator_id, updater_id, new_users = resolve_users(
+                cur, odoo_users, creator_uid, updater_uid, dry_run=dry_run
+            )
+            # 2) configuration and labels, 3) the item
+            config_id, details, config_created = get_configuration(
+                cur, config_name, updater_id, dry_run=dry_run
+            )
             details, new_labels, label_warnings = ensure_labels(
-                cur, config_id, details, attributes, dry_run=dry_run
+                cur, config_id, details, attributes, updater_id, dry_run=dry_run
             )
             values, warnings = build_item_values(product, attributes, details)
             warnings = label_warnings + warnings
@@ -566,12 +683,14 @@ def sync_product(odoo_id, dry_run=False):
                     "configuration_id": config_id,
                     "configuration_to_create": config_created,
                     "labels_to_create": new_labels,
+                    "users_to_create": new_users,
                     "smeitem_values": values,
                     "warnings": warnings,
                 }
 
             item_id, item_index, action = upsert_item(
-                cur, odoo_id, config_id, values, bool(product.get("active", True))
+                cur, odoo_id, config_id, values, bool(product.get("active", True)),
+                creator_id, updater_id,
             )
 
             # Earlier failures for this product are now fixed
@@ -594,6 +713,9 @@ def sync_product(odoo_id, dry_run=False):
         "configuration": config_name,
         "configuration_created": config_created,
         "labels_created": new_labels,
+        "users_created": new_users,
+        "created_by": creator_id,
+        "updated_by": updater_id,
         "warnings": warnings,
     }
 
