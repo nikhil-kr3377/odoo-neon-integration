@@ -473,7 +473,8 @@ def fetch_template_attributes(client, template_id):
         name = many2one_name(line.get("attribute_id"))
         values = [value_names[v] for v in (line.get("value_ids") or []) if v in value_names]
         if name and values:
-            attributes[compact(name)] = {"name": name, "value": ", ".join(values)}
+            attributes[compact(name)] = {"name": name, "value": ", ".join(values),
+                                         "count": len(values)}
     return attributes
 
 
@@ -487,8 +488,9 @@ def fetch_variant_values(client, variants):
 
 def variant_attributes(template_attributes, variant, values_by_id):
     """Attributes of one variant: the template's attributes, with the variant's own value
-    (Colour = Blue) instead of all values (Colour = Blue, Red). Also returns the variant's
-    value names for the item name."""
+    (Colour = Blue) instead of all values (Colour = Blue, Red). Also returns the value names
+    for the item name, picked the way Odoo names variants: only attributes whose line has
+    more than one value ("Vivo X1 (Black, 256 GB)", not every single-value spec)."""
     attributes = dict(template_attributes)
     value_names = []
     for value_id in variant.get("product_template_attribute_value_ids") or []:
@@ -496,8 +498,10 @@ def variant_attributes(template_attributes, variant, values_by_id):
         name = many2one_name(value.get("attribute_id")) if value else None
         if not name:
             continue
-        attributes[compact(name)] = {"name": name, "value": value["name"]}
-        value_names.append(value["name"])
+        key = compact(name)
+        if template_attributes.get(key, {}).get("count", 0) > 1:
+            value_names.append(value["name"])
+        attributes[key] = {"name": name, "value": value["name"]}
     return attributes, value_names
 
 
