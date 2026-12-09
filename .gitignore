@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+
+# Internal onboarding material (kept out of this public repo)
+onboarding/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
